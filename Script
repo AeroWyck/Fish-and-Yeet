@@ -1,0 +1,663 @@
+-- Yeet & Catch helper: auto fishing, aquarium, shop, Tug of War training and anti-AFK
+-- Drives the game's own fishing code, so throws and catches go through the normal flow.
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local PathfindingService = game:GetService("PathfindingService")
+local VirtualUser = game:GetService("VirtualUser")
+
+local env = getgenv()
+if env.YeetCatchStop then
+	pcall(env.YeetCatchStop)
+end
+
+local LocalPlayer = Players.LocalPlayer
+local Game = ReplicatedStorage:WaitForChild("Game")
+local Remotes = Game:WaitForChild("Remotes")
+local Catalog = require(Game:WaitForChild("Catalog")) :: any
+local AquariumLevels = require(ReplicatedStorage:WaitForChild("AquariumLevels")) :: any
+local ClientState = require(LocalPlayer:WaitForChild("PlayerScripts"):WaitForChild("ClientState")) :: any
+local TugConfig = require(Game:WaitForChild("TugConfig")) :: any
+local Throw = ReplicatedStorage:WaitForChild("Inputs"):WaitForChild("FishingContext"):WaitForChild("Throw") :: any
+
+---------------------------------------------------------------- game internals
+
+local function upvalue(fn: any, index: number): any
+	local ok, value = pcall(debug.getupvalue, fn, index)
+	return if ok then value else nil
+end
+
+local function named(fn: any, name: string): any
+	for index = 1, 30 do
+		local value = upvalue(fn, index)
+		if type(value) == "function" and debug.info(value, "n") == name then
+			return value
+		end
+	end
+	return nil
+end
+
+local function fromSignal(signal: any, name: string): (any, any)
+	for _, connection in getconnections(signal) do
+		local fn = connection.Function
+		local found = fn and named(fn, name)
+		if found then
+			return found, fn
+		end
+	end
+	return nil, nil
+end
+
+local startCharge, pressed = fromSignal(Throw.Pressed, "startCharge")
+local letGo = fromSignal(Throw.Released, "letGo")
+local overButton = pressed and named(pressed, "overButton")
+
+local throwButton: any = nil
+if overButton then
+	for index = 1, 6 do
+		local value = upvalue(overButton, index)
+		if typeof(value) == "Instance" and value:IsA("GuiButton") then
+			throwButton = value
+		end
+	end
+end
+
+local updateReel: any = nil
+for _, fn in getgc() do
+	if type(fn) == "function" and islclosure(fn) and debug.info(fn, "n") == "updateReel" then
+		updateReel = fn
+		break
+	end
+end
+
+local MODE = 1 -- letGo upvalue: current fishing step
+local POWER = 9 -- letGo upvalue: charge from 0 to 1
+
+if not (startCharge and letGo and throwButton and updateReel)
+	or type(upvalue(letGo, MODE)) ~= "string"
+	or type(upvalue(letGo, POWER)) ~= "number"
+then
+	error("Yeet & Catch script: the game updated and its fishing code moved. The script needs a refresh.")
+end
+
+---------------------------------------------------------------- state
+
+local on = {
+	fish = false,
+	minigame = false,
+	perfect = false,
+	aquarium = false,
+	rod = false,
+	bobber = false,
+	train = false,
+	afk = true,
+}
+local throwDelay = 0.5
+local hookDelay = 0.3
+local alive = true
+local connections: { RBXScriptConnection } = {}
+local window: any = nil
+local status: any = nil
+
+local chargedByScript = false
+local nextCast = 0
+local biteAt: number? = nil
+local lastSet = ""
+local idleSince: number? = nil
+local trainText = ""
+local shopText = "Turn on a toggle to start buying."
+
+env.YeetCatchStop = function()
+	alive = false
+	for _, connection in connections do
+		connection:Disconnect()
+	end
+	if window and not window.unloaded then
+		pcall(function()
+			window:Unload()
+		end)
+	end
+	env.YeetCatchStop = nil
+end
+
+---------------------------------------------------------------- fishing
+
+local function tryCast(now: number)
+	local data = ClientState.data
+	if now < nextCast or not data or not throwButton.Visible then
+		return
+	end
+	nextCast = now + 1
+
+	if #data.bag >= Catalog.bagMax(data) then
+		return
+	end
+
+	local character = LocalPlayer.Character
+	if ClientState.rodAway and character and not character:FindFirstChild("Fishing Rod") then
+		if ClientState.takeRod then
+			ClientState.takeRod()
+		end
+		return
+	end
+
+	startCharge()
+	chargedByScript = upvalue(letGo, MODE) == "charge"
+end
+
+local chargeStarted: number? = nil
+
+---------------------------------------------------------------- shop
+
+-- The next item is the first one after the best shop item you already own.
+local function nextItem(list: any, owned: any): any
+	local best = 0
+	for index, item in list do
+		if owned[item.id] then
+			best = index
+		end
+	end
+	return list[best + 1]
+end
+
+local pending: any = nil
+local nextBuy = 0
+
+-- Returns true when a purchase was just requested. Coins only, never Robux.
+local function tryBuy(now: number): boolean
+	local data = ClientState.data
+	if not data then
+		return false
+	end
+
+	if pending then
+		if data[pending.owned][pending.item.id] then
+			shopText = `Bought {pending.item.name}!`
+			pending = nil
+			nextBuy = now + 1
+		elseif now > pending.untilTime then
+			shopText = `The game did not accept buying {pending.item.name}. Trying again soon.`
+			pending = nil
+			nextBuy = now + 15
+		end
+		return false
+	end
+	if now < nextBuy or not (on.rod or on.bobber) then
+		return false
+	end
+
+	local lines = {}
+	for _, shop in
+		{
+			{ on = on.rod, list = Catalog.RODS, owned = "rods", action = "rod", label = "rod" },
+			{ on = on.bobber, list = Catalog.BOBBERS, owned = "bobbers", action = "bobber", label = "bobber" },
+		}
+	do
+		if shop.on then
+			local item = nextItem(shop.list, data[shop.owned])
+			if not item then
+				table.insert(lines, `You own every {shop.label}.`)
+			elseif data.coins >= item.price then
+				shopText = `Buying {item.name}...`
+				pending = { item = item, owned = shop.owned, untilTime = now + 4 }
+				Remotes.Do:FireServer(shop.action, item.id)
+				return true
+			else
+				table.insert(
+					lines,
+					`Next {shop.label}: {item.name}, {Catalog.short(data.coins)} of {Catalog.short(item.price)} coins`
+				)
+			end
+		end
+	end
+	shopText = table.concat(lines, "\n")
+	return false
+end
+
+---------------------------------------------------------------- fishing loop
+
+local function step()
+	if not alive then
+		return
+	end
+	local now = os.clock()
+	local mode = upvalue(letGo, MODE)
+
+	if mode ~= "charge" then
+		chargedByScript = false
+		chargeStarted = nil
+	end
+	if mode ~= "bite" then
+		biteAt = nil
+	end
+
+	if mode ~= "idle" then
+		idleSince = nil
+	end
+
+	if mode == "idle" then
+		local since = idleSince or now
+		idleSince = since
+		-- Buys between catches, so a new rod never interrupts a line in the water.
+		if tryBuy(now) then
+			nextCast = now + 1
+		elseif on.fish and not on.train and now - since >= throwDelay then
+			tryCast(now)
+		end
+	elseif mode == "charge" then
+		chargeStarted = chargeStarted or now
+		if on.perfect then
+			-- Releases your own throws at 120% too, not only automatic ones.
+			if upvalue(letGo, POWER) >= Catalog.PERFECT_AT then
+				letGo()
+			end
+		elseif chargedByScript and now - (chargeStarted :: number) > 0.7 then
+			letGo()
+		end
+	elseif mode == "bite" and (on.fish or on.minigame) then
+		biteAt = biteAt or now
+		if now - (biteAt :: number) >= hookDelay then
+			biteAt = nil
+			debug.setupvalue(letGo, MODE, "hooked")
+			Remotes.Hook:FireServer()
+		end
+	elseif mode == "reel" and on.minigame then
+		-- Keep the green zone on the fish. The bar still fills at its normal speed.
+		local reel = upvalue(updateReel, 1)
+		if type(reel) == "table" and not reel.done then
+			local half = reel.width / 2
+			reel.zone = math.clamp(reel.fish, half, 1 - half)
+			reel.speed = 0
+		end
+	end
+end
+
+table.insert(connections, RunService.Heartbeat:Connect(step))
+
+---------------------------------------------------------------- aquarium
+
+local function placeBest()
+	local data = ClientState.data
+	local level = data and AquariumLevels[data.aquarium]
+	if not level then
+		return
+	end
+
+	local all, ids = {}, {}
+	for _, list in { data.tank, data.bag } do
+		for _, fish in list do
+			table.insert(all, Catalog.tankPoints(fish))
+			table.insert(ids, fish.u)
+		end
+	end
+	table.sort(all, function(a, b)
+		return a > b
+	end)
+	table.sort(ids)
+
+	local best = 0
+	for index = 1, math.min(level.fish, #all) do
+		best += all[index]
+	end
+
+	-- Ask once per collection, so a disagreement with the server can't cause spam.
+	local set = level.fish .. ":" .. table.concat(ids, ",")
+	if best > Catalog.tankRate(data.tank) * 1.0001 and set ~= lastSet then
+		lastSet = set
+		Remotes.Do:FireServer("best", nil)
+	end
+end
+
+---------------------------------------------------------------- Tug of War (walking only)
+
+local function body(): (any, any)
+	local character = LocalPlayer.Character
+	local humanoid = character and character:FindFirstChildWhichIsA("Humanoid")
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	if humanoid and root and humanoid.Health > 0 then
+		return humanoid, root
+	end
+	return nil, nil
+end
+
+local function flat(a: Vector3, b: Vector3): number
+	return Vector2.new(a.X - b.X, a.Z - b.Z).Magnitude
+end
+
+local function onIsland(): boolean
+	local _, root = body()
+	return root ~= nil and flat(root.Position, TugConfig.MIDDLE) < TugConfig.RADIUS + 20
+end
+
+local function training(): boolean
+	return alive and on.train
+end
+
+-- Walks to a point. Returns early when `done` says so, or when the walk gets stuck.
+local function walkTo(goal: Vector3, reach: number, done: () -> boolean): boolean
+	local _, root = body()
+	if not root then
+		return false
+	end
+	local path = PathfindingService:CreatePath({ AgentRadius = 2, AgentHeight = 5, AgentCanJump = true })
+	local ok = pcall(path.ComputeAsync, path, root.Position, goal)
+
+	local points: { any } = {}
+	if ok and path.Status == Enum.PathStatus.Success then
+		points = path:GetWaypoints()
+	elseif flat(root.Position, goal) < 50 then
+		points = { { Position = goal, Action = Enum.PathWaypointAction.Walk } }
+	else
+		return false
+	end
+
+	for _, point in points do
+		local started = os.clock()
+		while true do
+			local humanoid, here = body()
+			if not humanoid or not training() then
+				return false
+			elseif done() then
+				return true
+			elseif flat(here.Position, point.Position) < 2 then
+				break
+			end
+			local spent = os.clock() - started
+			if spent > 4 then
+				return false
+			end
+			if point.Action == Enum.PathWaypointAction.Jump or spent > 1.5 then
+				humanoid.Jump = true
+			end
+			humanoid:MoveTo(point.Position)
+			task.wait(0.1)
+		end
+	end
+
+	local _, here = body()
+	return done() or (here ~= nil and flat(here.Position, goal) < reach)
+end
+
+local function freeSpot(): number?
+	local taken = {}
+	for _, player in Players:GetPlayers() do
+		local tug = player ~= LocalPlayer and TugConfig.read(player:GetAttribute("Tug"))
+		if tug then
+			taken[tug.place] = true
+		end
+	end
+	local _, root = body()
+	local best, distance = nil, math.huge
+	for place = 1, TugConfig.MANY do
+		local away = root and flat(root.Position, TugConfig.place(place).Position) or math.huge
+		if not taken[place] and away < distance then
+			best, distance = place, away
+		end
+	end
+	return best
+end
+
+local function pulling(): boolean
+	return LocalPlayer:GetAttribute("Tug") ~= nil
+end
+
+local function trainStep()
+	local _, root = body()
+	if not root then
+		trainText = "Waiting for your character."
+	elseif pulling() then
+		trainText = `Pulling. Strength {Catalog.short(tonumber(LocalPlayer:GetAttribute("Strength")) or 0)}`
+	elseif upvalue(letGo, MODE) ~= "idle" then
+		trainText = "Finishing the current catch first."
+	elseif not onIsland() then
+		local gate = workspace.Map:FindFirstChild("TugGate")
+		local door = gate and gate:FindFirstChild("Door")
+		if not door then
+			trainText = "The Tug of War portal is not here right now."
+			return
+		end
+		trainText = "Walking to the Tug of War portal."
+		-- Line up with the ramp on the near side first, so the posts don't get in the way.
+		local out = door.CFrame.LookVector
+		if (root.Position - door.Position):Dot(out) < 0 then
+			out = -out
+		end
+		walkTo(door.Position + out * 14, 4, onIsland)
+		if not walkTo(door.Position, 1, onIsland) then
+			trainText = "Can't find a walking path. Go closer to the pier."
+			task.wait(1)
+		else
+			task.wait(1.5) -- let the portal finish
+		end
+	else
+		local place = freeSpot()
+		if not place then
+			trainText = "Every pulling spot is taken. Waiting."
+			return
+		end
+		local spot = TugConfig.place(place).Position
+		trainText = `Walking to pulling spot {place}.`
+		if flat(root.Position, spot) < 2.5 then
+			-- Already standing there: give it a moment, then step off and on again.
+			local waited = os.clock()
+			while training() and not pulling() and os.clock() - waited < 8 do
+				task.wait(0.25)
+			end
+			if training() and not pulling() then
+				local middle = TugConfig.MIDDLE
+				walkTo(spot + (Vector3.new(middle.X, spot.Y, middle.Z) - spot).Unit * 14, 3, pulling)
+			end
+		else
+			walkTo(spot, 2.5, pulling)
+		end
+	end
+end
+
+local function stopWalking()
+	local humanoid, root = body()
+	if humanoid then
+		humanoid:MoveTo(root.Position)
+	end
+end
+
+task.spawn(function()
+	while alive do
+		if on.train then
+			local ok, problem = pcall(trainStep)
+			if not ok then
+				warn("[Yeet & Catch] training:", problem)
+				task.wait(2)
+			end
+		end
+		task.wait(0.25)
+	end
+end)
+
+---------------------------------------------------------------- anti-AFK
+
+table.insert(
+	connections,
+	LocalPlayer.Idled:Connect(function()
+		if on.afk then
+			VirtualUser:CaptureController()
+			VirtualUser:ClickButton2(Vector2.new())
+		end
+	end)
+)
+
+---------------------------------------------------------------- menu
+
+local Rayfield = loadstring(game:HttpGet("https://sirius.menu/gen2"))()
+window = Rayfield:CreateWindow({ name = "Yeet & Catch", subtitle = "Auto fishing" })
+env.YeetCatchWindow = window
+local tab = window:CreateTab({ name = "Main", icon = 93364949241311 })
+
+tab:CreateSection({ name = "Fishing" })
+tab:CreateToggle({
+	name = "Auto Fish",
+	description = "Throws and hooks for you.",
+	flag = "AutoFish",
+	callback = function(value)
+		on.fish = value
+	end,
+})
+tab:CreateToggle({
+	name = "Auto Minigame",
+	description = "Taps on the bite and keeps the bar on the fish.",
+	flag = "AutoMinigame",
+	callback = function(value)
+		on.minigame = value
+	end,
+})
+tab:CreateToggle({
+	name = "Auto 120%",
+	description = "Lets go at 120% power, on your own throws too.",
+	flag = "Auto120",
+	callback = function(value)
+		on.perfect = value
+	end,
+})
+
+tab:CreateSlider({
+	name = "Throw Delay",
+	description = "Wait after each catch before the next throw.",
+	flag = "ThrowDelay",
+	range = { 0, 10 },
+	increment = 0.1,
+	value = throwDelay,
+	suffix = "s",
+	callback = function(value)
+		throwDelay = value
+	end,
+})
+tab:CreateSlider({
+	name = "Hook Delay",
+	description = "Wait before tapping on a bite.",
+	flag = "HookDelay",
+	range = { 0, 1.2 },
+	increment = 0.1,
+	value = hookDelay,
+	suffix = "s",
+	callback = function(value)
+		hookDelay = value
+	end,
+})
+
+tab:CreateSection({ name = "Aquarium" })
+tab:CreateToggle({
+	name = "Auto Equip Best",
+	description = "Puts your best earning fish in the aquarium.",
+	flag = "AutoEquipBest",
+	callback = function(value)
+		on.aquarium = value
+		lastSet = ""
+	end,
+})
+
+status = tab:CreateText({ name = "Status", text = "Ready." })
+
+local shopTab = window:CreateTab({ name = "Shop" })
+shopTab:CreateToggle({
+	name = "Auto Buy Next Rod",
+	description = "Buys the next rod when you have enough coins.",
+	flag = "AutoBuyRod",
+	callback = function(value)
+		on.rod = value
+	end,
+})
+shopTab:CreateToggle({
+	name = "Auto Buy Next Bobber",
+	description = "Buys the next bobber when you have enough coins.",
+	flag = "AutoBuyBobber",
+	callback = function(value)
+		on.bobber = value
+	end,
+})
+local shopStatus = shopTab:CreateText({ name = "Next up", text = shopText })
+
+local trainTab = window:CreateTab({ name = "Strength" })
+trainTab:CreateToggle({
+	name = "Auto Tug of War",
+	description = "Walks through the portal and onto a pulling spot. Pauses Auto Fish.",
+	flag = "AutoTug",
+	callback = function(value)
+		on.train = value
+		if not value then
+			trainText = ""
+			stopWalking()
+		end
+	end,
+})
+local trainStatus = trainTab:CreateText({ name = "Status", text = "Off." })
+
+local otherTab = window:CreateTab({ name = "Other" })
+otherTab:CreateToggle({
+	name = "Anti-AFK",
+	description = "Stops Roblox from kicking you for being idle.",
+	flag = "AntiAFK",
+	value = true,
+	callback = function(value)
+		on.afk = value
+	end,
+})
+
+local STEPS = {
+	charge = "Charging the throw",
+	sent = "Throwing",
+	wait = "Waiting for a bite",
+	bite = "Bite!",
+	hooked = "Hooked",
+	reel = "Reeling in",
+	result = "Showing the catch",
+}
+
+local function describe(): string
+	local data = ClientState.data
+	if not data then
+		return "Waiting for the game to load."
+	end
+	local bag = `Bag {#data.bag}/{Catalog.bagMax(data)}`
+	local mode = upvalue(letGo, MODE)
+	if STEPS[mode] then
+		return `{STEPS[mode]}. {bag}`
+	elseif on.train then
+		return `Paused while training strength. {bag}`
+	elseif not on.fish then
+		return `Ready. {bag}`
+	elseif #data.bag >= Catalog.bagMax(data) then
+		return `Bag is full: sell some fish to continue. {bag}`
+	elseif ClientState.window then
+		return `Paused while a game window is open. {bag}`
+	elseif not throwButton.Visible then
+		return `Go to a fishing spot to start. {bag}`
+	end
+	return `Fishing. {bag}`
+end
+
+task.spawn(function()
+	local shown, checked = {}, 0
+	local function show(element: any, text: string)
+		if text ~= shown[element] then
+			shown[element] = text
+			element:Set(text)
+		end
+	end
+	while alive do
+		if window.unloaded then
+			env.YeetCatchStop()
+			break
+		end
+		show(status, describe())
+		show(shopStatus, if on.rod or on.bobber then shopText else "Turn on a toggle to start buying.")
+		show(trainStatus, if on.train then trainText else "Off.")
+		if on.aquarium and os.clock() - checked > 3 then
+			checked = os.clock()
+			local ok, problem = pcall(placeBest)
+			if not ok then
+				warn("[Yeet & Catch] aquarium:", problem)
+			end
+		end
+		task.wait(0.25)
+	end
+end)
