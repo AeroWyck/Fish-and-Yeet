@@ -1,4 +1,4 @@
--- Yeet & Catch helper: auto fishing, aquarium, shop, Tug of War training and anti-AFK
+-- Yeet & Catch helper: auto fishing, aquarium, rolls, upgrades, buying, selling, training, ESP and webhook
 -- Drives the game's own fishing code, so throws and catches go through the normal flow.
 
 local Players = game:GetService("Players")
@@ -6,6 +6,7 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local PathfindingService = game:GetService("PathfindingService")
 local VirtualUser = game:GetService("VirtualUser")
+local HttpService = game:GetService("HttpService")
 
 local env = getgenv()
 if env.YeetCatchStop then
@@ -18,6 +19,7 @@ local Remotes = Game:WaitForChild("Remotes")
 local Catalog = require(Game:WaitForChild("Catalog")) :: any
 local AquariumLevels = require(ReplicatedStorage:WaitForChild("AquariumLevels")) :: any
 local ClientState = require(LocalPlayer:WaitForChild("PlayerScripts"):WaitForChild("ClientState")) :: any
+local CrateSpin = require(LocalPlayer.PlayerScripts:WaitForChild("CrateSpin")) :: any
 local TugConfig = require(Game:WaitForChild("TugConfig")) :: any
 local Throw = ReplicatedStorage:WaitForChild("Inputs"):WaitForChild("FishingContext"):WaitForChild("Throw") :: any
 
@@ -83,7 +85,7 @@ end
 
 ---------------------------------------------------------------- state
 
-local on = {
+local on: { [string]: boolean } = {
 	fish = false,
 	minigame = false,
 	perfect = false,
@@ -92,6 +94,9 @@ local on = {
 	bobber = false,
 	train = false,
 	afk = true,
+	skipRoll = true,
+	hookCatch = true,
+	hookCoins = true,
 }
 local throwDelay = 0.5
 local hookDelay = 0.3
@@ -106,12 +111,15 @@ local biteAt: number? = nil
 local lastSet = ""
 local idleSince: number? = nil
 local trainText = ""
-local shopText = "Turn on a toggle to start buying."
+local duckTexts: { any } = {}
 
 env.YeetCatchStop = function()
 	alive = false
 	for _, connection in connections do
 		connection:Disconnect()
+	end
+	for _, text in duckTexts do
+		text:Remove()
 	end
 	if window and not window.unloaded then
 		pcall(function()
@@ -125,7 +133,7 @@ end
 
 local function tryCast(now: number)
 	local data = ClientState.data
-	if now < nextCast or not data or not throwButton.Visible then
+	if now < nextCast or not data or not throwButton.Visible or CrateSpin.busy then
 		return
 	end
 	nextCast = now + 1
@@ -148,7 +156,84 @@ end
 
 local chargeStarted: number? = nil
 
----------------------------------------------------------------- shop
+---------------------------------------------------------------- webhook
+
+local hook = { url = "", minRarity = 5, queue = {} :: { any }, rarest = nil :: any, note = "Paste a Discord webhook link to start." }
+
+local function post(title: string, text: string, color: Color3?)
+	if hook.url ~= "" and #hook.queue < 20 then
+		table.insert(hook.queue, {
+			title = title,
+			description = text,
+			color = tonumber((color or Color3.fromRGB(214, 58, 52)):ToHex(), 16),
+		})
+	end
+end
+
+task.spawn(function()
+	while alive do
+		local embed = hook.queue[1]
+		if embed and hook.url ~= "" then
+			local ok, reply = pcall(request, {
+				Url = hook.url,
+				Method = "POST",
+				Headers = { ["Content-Type"] = "application/json" },
+				Body = HttpService:JSONEncode({
+					username = "Yeet & Catch",
+					embeds = { embed },
+					allowed_mentions = { parse = {} },
+				}),
+			})
+			local code = if ok and type(reply) == "table" then reply.StatusCode else 0
+			if code == 429 then
+				hook.note = "Discord asked to slow down. Trying again soon."
+				task.wait(10)
+			else
+				table.remove(hook.queue, 1)
+				hook.note = if code >= 200 and code < 300
+					then `Last message sent at {os.date("%H:%M:%S")}.`
+					elseif code == 0 then "Could not reach Discord."
+					else `Discord refused the message (code {code}). Check the link.`
+			end
+		end
+		task.wait(1.5)
+	end
+end)
+
+table.insert(
+	connections,
+	Remotes:WaitForChild("Fx").OnClientEvent:Connect(function(kind, player, id, kg, value, first, mutation, effects)
+		if kind ~= "caught" or player ~= LocalPlayer then
+			return
+		end
+		local fish = Catalog.fishById[id]
+		if not fish then
+			return
+		end
+		local rarity = Catalog.RARITY[fish.rarity]
+		local ok, name = pcall(Catalog.nameWithMutation, fish, mutation, kg, effects)
+		local place = if fish.spot then Catalog.SPOT_NAMES[fish.spot] else Catalog.STAGES[fish.stage]
+		-- Remembers the newest catch of the highest rarity so far this session.
+		if not hook.rarest or fish.rarity >= hook.rarest.rarity then
+			hook.rarest = {
+				rarity = fish.rarity,
+				text = `{if ok then name else fish.name} ({rarity.name}, {kg} kg)`,
+			}
+		end
+		if not on.hookCatch or fish.rarity < hook.minRarity then
+			return
+		end
+		post(
+			`Rare catch: {if ok then name else fish.name}`,
+			`**{rarity.name}** from {place or "a secret spot"}\n{kg} kg, worth {Catalog.short(value)} coins{if first
+				then "\nNew fish for your book!"
+				else ""}`,
+			rarity.color
+		)
+	end)
+)
+
+---------------------------------------------------------------- buying
 
 -- The next item is the first one after the best shop item you already own.
 local function nextItem(list: any, owned: any): any
@@ -161,10 +246,190 @@ local function nextItem(list: any, owned: any): any
 	return list[best + 1]
 end
 
+local keepCoins = 0
+local baitStock = 100
+local materialStock = 50
+local rollDelay = 2
+local rolled = {} -- crate id -> rolls finished
+local scriptRoll = false
+
+local jobs: { any } = {}
+local notes: { [string]: string } = {}
+local retryAt: { [string]: number } = {}
 local pending: any = nil
 local nextBuy = 0
 
--- Returns true when a purchase was just requested. Coins only, never Robux.
+-- `find` returns what to buy next, or nil and the reason there is nothing to buy.
+-- `count` goes up when the game accepts the purchase, which is how success is confirmed.
+local function job(key: string, find: (data: any) -> (any, string?))
+	table.insert(jobs, { key = key, find = find })
+end
+
+job("tank", function(data)
+	local price = Catalog.AQUARIUM_PRICES[data.aquarium + 1]
+	if not price or not AquariumLevels[data.aquarium + 1] then
+		return nil, "Aquarium: max level."
+	end
+	return {
+		action = "aquarium",
+		name = `Aquarium level {data.aquarium + 1}`,
+		coins = price,
+		count = function(now)
+			return now.aquarium
+		end,
+	}
+end)
+
+job("coach", function(data)
+	-- Cheapest training first.
+	local best, cost = nil, math.huge
+	for _, upgrade in Catalog.UPGRADES do
+		local level = data.upgrades[upgrade.id] or 0
+		if upgrade.id ~= "bag" and level < Catalog.upgradeMax(upgrade) then
+			local price = Catalog.upgradePrice(upgrade, level)
+			if price < cost then
+				best, cost = upgrade, price
+			end
+		end
+	end
+	if not best then
+		return nil, "Coach Kai: every training is maxed."
+	end
+	return {
+		action = "upgrade",
+		id = best.id,
+		name = `{best.name} training`,
+		coins = cost,
+		count = function(now)
+			return now.upgrades[best.id] or 0
+		end,
+	}
+end)
+
+job("rodUp", function(data)
+	local rod = Catalog.rodById[data.rod]
+	if not rod then
+		return nil, "Rod: none equipped."
+	end
+	local level = Catalog.rodLevel(data, rod.id)
+	if level >= Catalog.ROD_MAX_LEVEL then
+		return nil, `Rod: {rod.name} is max level.`
+	end
+	local needs = Catalog.levelMaterials(level)
+	if not Catalog.hasMaterials(data, needs) then
+		return nil, `Rod: {rod.name} +{level + 1} needs {Catalog.materialText(needs)}`
+	end
+	return {
+		action = "rodUp",
+		id = rod.id,
+		name = `{rod.name} +{level + 1}`,
+		-- The game uses a spare rod in place of coins when you have one.
+		coins = if Catalog.rodDupes(data, rod.id) > 0 then 0 else Catalog.levelPrice(rod, level),
+		count = function(now)
+			return Catalog.rodLevel(now, rod.id)
+		end,
+	}
+end)
+
+job("bobberUp", function(data)
+	local bobber = Catalog.bobberById[data.bobber]
+	if not bobber then
+		return nil, "Bobber: none equipped."
+	end
+	local level = Catalog.bobberLevel(data, bobber.id)
+	if level >= Catalog.BOBBER_MAX_LEVEL then
+		return nil, `Bobber: {bobber.name} is max level.`
+	end
+	return {
+		action = "bobberUp",
+		id = bobber.id,
+		name = `{bobber.name} +{level + 1}`,
+		coins = Catalog.levelPrice(bobber, level),
+		count = function(now)
+			return Catalog.bobberLevel(now, bobber.id)
+		end,
+	}
+end)
+
+for _, shop in
+	{
+		{ key = "rod", list = Catalog.RODS, owned = "rods", action = "rod" },
+		{ key = "bobber", list = Catalog.BOBBERS, owned = "bobbers", action = "bobber" },
+	}
+do
+	job(shop.key, function(data)
+		local item = nextItem(shop.list, data[shop.owned])
+		if not item then
+			return nil, `You own every shop {shop.key}.`
+		end
+		return {
+			action = shop.action,
+			id = item.id,
+			name = item.name,
+			coins = item.price,
+			count = function(now)
+				return if now[shop.owned][item.id] then 1 else 0
+			end,
+		}
+	end)
+end
+
+for _, bait in { Catalog.baitById.FatWorm, Catalog.baitById.MoonWorm } do
+	job(bait.id, function(data)
+		local have = (data.bait or {})[bait.id] or 0
+		if have >= baitStock then
+			return nil, `{bait.name}: {have} in stock.`
+		end
+		return {
+			action = "bait",
+			id = bait.id,
+			name = `{bait.count} {bait.name}`,
+			coins = bait.coins,
+			count = function(now)
+				return (now.bait or {})[bait.id] or 0
+			end,
+		}
+	end)
+end
+
+for _, material in Catalog.MATERIALS do
+	job(material.id, function(data)
+		local have = data.mats[material.id] or 0
+		if have >= materialStock then
+			return nil, `{material.name}: {have} in stock.`
+		end
+		return {
+			action = "material",
+			id = material.id,
+			name = material.name,
+			coins = material.price,
+			count = function(now)
+				return now.mats[material.id] or 0
+			end,
+		}
+	end)
+end
+
+for _, crate in Catalog.CRATES do
+	job("crate" .. crate.id, function()
+		if crate.diamonds and LocalPlayer:GetAttribute("DiamondCrates") ~= true then
+			return nil, `{crate.name}: not available on this account.`
+		end
+		return {
+			action = "crate",
+			id = crate.id,
+			name = crate.name,
+			crate = true,
+			coins = if crate.diamonds then 0 else crate.price,
+			gems = crate.diamonds,
+			count = function()
+				return rolled[crate.id] or 0
+			end,
+		}
+	end)
+end
+
+-- Returns true when a purchase was just requested. Coins and gems only, never Robux.
 local function tryBuy(now: number): boolean
 	local data = ClientState.data
 	if not data then
@@ -172,47 +437,376 @@ local function tryBuy(now: number): boolean
 	end
 
 	if pending then
-		if data[pending.owned][pending.item.id] then
-			shopText = `Bought {pending.item.name}!`
+		if pending.count(data) > pending.before then
+			notes[pending.key] = if pending.crate then `Rolled a {pending.name}.` else `Bought {pending.name}!`
+			nextBuy = now + (if pending.crate then rollDelay else 0.6)
 			pending = nil
-			nextBuy = now + 1
 		elseif now > pending.untilTime then
-			shopText = `The game did not accept buying {pending.item.name}. Trying again soon.`
+			notes[pending.key] = `The game did not accept {pending.name}. Trying again in 30 seconds.`
+			retryAt[pending.key] = now + 30
 			pending = nil
-			nextBuy = now + 15
 		end
 		return false
 	end
-	if now < nextBuy or not (on.rod or on.bobber) then
+	if now < nextBuy or CrateSpin.busy then
 		return false
 	end
+	nextBuy = now + 0.25
 
-	local lines = {}
-	for _, shop in
-		{
-			{ on = on.rod, list = Catalog.RODS, owned = "rods", action = "rod", label = "rod" },
-			{ on = on.bobber, list = Catalog.BOBBERS, owned = "bobbers", action = "bobber", label = "bobber" },
-		}
-	do
-		if shop.on then
-			local item = nextItem(shop.list, data[shop.owned])
-			if not item then
-				table.insert(lines, `You own every {shop.label}.`)
-			elseif data.coins >= item.price then
-				shopText = `Buying {item.name}...`
-				pending = { item = item, owned = shop.owned, untilTime = now + 4 }
-				Remotes.Do:FireServer(shop.action, item.id)
-				return true
+	for _, entry in jobs do
+		if on[entry.key] and now >= (retryAt[entry.key] or 0) then
+			local offer, reason = entry.find(data)
+			if not offer then
+				notes[entry.key] = reason or ""
+			elseif offer.gems and data.diamonds < offer.gems then
+				notes[entry.key] = `{offer.name}: {data.diamonds} of {offer.gems} gems`
+			elseif offer.coins > 0 and data.coins - offer.coins < keepCoins then
+				notes[entry.key] = `{offer.name}: {Catalog.short(data.coins)} of {Catalog.short(offer.coins + keepCoins)} coins`
 			else
-				table.insert(
-					lines,
-					`Next {shop.label}: {item.name}, {Catalog.short(data.coins)} of {Catalog.short(item.price)} coins`
-				)
+				notes[entry.key] = `Buying {offer.name}...`
+				offer.key = entry.key
+				offer.before = offer.count(data)
+				offer.untilTime = now + 4
+				pending = offer
+				scriptRoll = offer.crate == true
+				Remotes.Do:FireServer(offer.action, offer.id)
+				return true
 			end
 		end
 	end
-	shopText = table.concat(lines, "\n")
 	return false
+end
+
+table.insert(
+	connections,
+	Remotes:WaitForChild("Crate").OnClientEvent:Connect(function(_, _, _, crateId)
+		rolled[crateId] = (rolled[crateId] or 0) + 1
+
+		-- Only closes the roll screen for rolls this script made.
+		if not scriptRoll then
+			return
+		end
+		scriptRoll = false
+		local started = os.clock()
+		while not CrateSpin.busy and os.clock() - started < 1 do
+			task.wait()
+		end
+		if not on.skipRoll then
+			while CrateSpin.spinning and os.clock() - started < 10 do
+				task.wait(0.1)
+			end
+			task.wait(2)
+		end
+		local screen = LocalPlayer.PlayerGui:FindFirstChild("CrateSpin", true)
+		if screen then
+			screen:Destroy()
+		end
+		task.wait(0.2)
+		CrateSpin.busy = false
+		CrateSpin.spinning = false
+	end)
+)
+
+local function report(keys: { string }): string
+	local lines = {}
+	for _, key in keys do
+		if on[key] then
+			table.insert(lines, notes[key] or "Waiting for the current catch to finish.")
+		end
+	end
+	return if #lines > 0 then table.concat(lines, "\n") else "Turn on a toggle to start."
+end
+
+---------------------------------------------------------------- golden duck ESP
+
+local duckMarks: { any } = {}
+for _, duck in Catalog.DUCKS do
+	local text = Drawing.new("Text")
+	text.Size = 18
+	text.Center = true
+	text.Outline = true
+	text.Color = Color3.fromRGB(255, 206, 74)
+	text.Visible = false
+	table.insert(duckTexts, text)
+	table.insert(duckMarks, { duck = duck, text = text })
+end
+
+local function duckFound(duck: any): boolean
+	local data = ClientState.data
+	return data ~= nil and data.ducks ~= nil and data.ducks[duck.id] == true
+end
+
+local function drawDucks()
+	local camera = workspace.CurrentCamera
+	for _, mark in duckMarks do
+		local shown = false
+		if on.ducks and camera and not duckFound(mark.duck) then
+			local at = mark.duck.at
+			local spot = Vector3.new(at.X, at.Y + 3, at.Z)
+			local point = camera:WorldToViewportPoint(spot)
+			if point.Z > 0 then
+				local away = math.floor((camera.CFrame.Position - spot).Magnitude)
+				mark.text.Text = `Golden Duck [{away} studs]\n{mark.duck.clue}`
+				mark.text.Position = Vector2.new(point.X, point.Y)
+				shown = true
+			end
+		end
+		mark.text.Visible = shown
+	end
+end
+table.insert(connections, RunService.RenderStepped:Connect(drawDucks))
+
+local function describeDucks(): string
+	if not ClientState.data then
+		return "Waiting for the game to load."
+	end
+	local left = {}
+	for _, mark in duckMarks do
+		if not duckFound(mark.duck) then
+			table.insert(left, "- " .. mark.duck.clue)
+		end
+	end
+	if #left == 0 then
+		return "You found every golden duck!"
+	end
+	return `Found {#duckMarks - #left} of {#duckMarks}. Still hidden:\n{table.concat(left, "\n")}`
+end
+
+---------------------------------------------------------------- secret pool ESP
+
+local function tugDoor(): Vector3?
+	local gate = (workspace :: any).Map:FindFirstChild("TugGate")
+	local door = gate and gate:FindFirstChild("Door")
+	return if door then door.Position else Vector3.new(-34.5, 15.5, 32.6)
+end
+
+-- Kraken Island's gate only exists while its event is running.
+local function krakenDoor(): Vector3?
+	local hub = (workspace :: any).Map:FindFirstChild("Hub")
+	local gate = hub and hub:FindFirstChild("PirateGate")
+	return if gate and gate:IsA("PVInstance") then gate:GetPivot().Position else nil
+end
+
+local POOLS: { any } = {
+	{ key = "poolPeak", id = "peak", at = Vector3.new(310, 137, 162), color = Color3.fromRGB(150, 210, 255) },
+	{
+		key = "poolGrotto",
+		id = "grotto",
+		at = Vector3.new(-10, -216, 422),
+		color = Color3.fromRGB(112, 230, 200),
+		door = function()
+			return Vector3.new(0, 15, 416)
+		end,
+		inside = function(from: Vector3)
+			return from.Y < -100
+		end,
+	},
+	{
+		key = "poolTug",
+		id = "tug",
+		at = TugConfig.MIDDLE + Vector3.new(0, 12, 0),
+		color = Color3.fromRGB(255, 150, 90),
+		door = tugDoor,
+	},
+	{
+		key = "poolKraken",
+		id = "kraken",
+		at = Vector3.new(-3000, 20, 0),
+		color = Color3.fromRGB(196, 130, 255),
+		door = krakenDoor,
+	},
+}
+for _, pool in POOLS do
+	local text = Drawing.new("Text")
+	text.Size = 18
+	text.Center = true
+	text.Outline = true
+	text.Color = pool.color
+	text.Visible = false
+	table.insert(duckTexts, text)
+	pool.text = text
+end
+
+-- Separate areas are marked at their entrance until you are inside them.
+local function poolTarget(pool: any, from: Vector3): (Vector3?, string)
+	if not pool.door then
+		return pool.at, ""
+	end
+	local inside
+	if pool.inside then
+		inside = pool.inside(from)
+	else
+		inside = (from - pool.at).Magnitude < 400
+	end
+	if inside then
+		return pool.at, ""
+	end
+	return pool.door(), " entrance"
+end
+
+table.insert(
+	connections,
+	RunService.RenderStepped:Connect(function()
+		local camera = workspace.CurrentCamera
+		for _, pool in POOLS do
+			local shown = false
+			if on[pool.key] and camera then
+				local from = camera.CFrame.Position
+				local target, suffix = poolTarget(pool, from)
+				if target then
+					local point = camera:WorldToViewportPoint(target)
+					if point.Z > 0 then
+						local away = math.floor((from - target).Magnitude)
+						pool.text.Text = `{Catalog.SPOT_NAMES[pool.id]}{suffix}\n[{away} studs]`
+						pool.text.Position = Vector2.new(point.X, point.Y)
+						shown = true
+					end
+				end
+			end
+			pool.text.Visible = shown
+		end
+	end)
+)
+
+---------------------------------------------------------------- aquarium coins
+
+local collectEvery = 60
+local lastCollect = 0
+
+local function collect(now: number)
+	local data = ClientState.data
+	if on.collect and data and #data.tank > 0 and now - lastCollect >= collectEvery then
+		lastCollect = now
+		Remotes.Do:FireServer("collect")
+	end
+end
+
+-- Coins waiting in your own aquarium, as shown on it. Only readable while it is loaded nearby.
+local function shownBank(): number
+	local slots = (workspace :: any).Map.Hub:FindFirstChild("AquariumSlots")
+	for _, slot in if slots then slots:GetChildren() else {} do
+		local aquarium = slot:FindFirstChild("Aquarium")
+		if aquarium and aquarium:GetAttribute("OwnerId") == LocalPlayer.UserId then
+			return tonumber(aquarium:GetAttribute("Bank")) or 0
+		end
+	end
+	return 0
+end
+
+local bank = { last = nil :: number?, peak = 0, quietUntil = 0, session = 0 }
+
+-- A collection empties the bank, whether the script or you pressed Collect.
+local function watchBank(now: number)
+	local data = ClientState.data
+	local waiting = data and tonumber(data.bank)
+	if not waiting then
+		return
+	end
+	if bank.last and bank.last >= 1 and waiting < bank.last * 0.5 then
+		local amount = math.floor(math.max(bank.peak, bank.last) - waiting)
+		bank.session += amount
+		bank.peak = 0
+		bank.quietUntil = now + 2
+		if on.hookCoins then
+			post(
+				"Coins collected",
+				`**+{Catalog.short(amount)}** coins from your aquarium\nThis session: {Catalog.short(bank.session)}\nLatest rarest fish: {if hook.rarest
+					then hook.rarest.text
+					else "none yet"}`,
+				Color3.fromRGB(190, 160, 48)
+			)
+		end
+	elseif now > bank.quietUntil then
+		bank.peak = math.max(bank.peak, waiting, shownBank())
+	end
+	bank.last = waiting
+end
+
+---------------------------------------------------------------- auto sell
+
+local sellBelow = 0 -- coins a minute, the same number the fish cards show
+local sellRarity = 3
+local sale: any = nil
+local nextSell = 0
+local sold = { fish = 0, coins = 0 }
+local sellText = ""
+
+local function inBag(data: any, id: any): boolean
+	for _, fish in data.bag do
+		if fish.u == id then
+			return true
+		end
+	end
+	return false
+end
+
+local function fishToSell(data: any): any
+	-- With Auto Equip Best on, fish that would improve the aquarium are left for it.
+	local worst = math.huge
+	if on.aquarium then
+		local level = AquariumLevels[data.aquarium]
+		if level and #data.tank < level.fish then
+			worst = -1
+		else
+			for _, fish in data.tank do
+				worst = math.min(worst, Catalog.tankPoints(fish))
+			end
+		end
+	end
+
+	local bonus = Catalog.tankBonus(data)
+	for _, fish in data.bag do
+		local kind = Catalog.fishById[fish.id]
+		local points = Catalog.tankPoints(fish)
+		if
+			kind
+			and not fish.k -- locked
+			and not fish.f -- favorite
+			and kind.rarity <= sellRarity
+			and points * bonus < sellBelow
+			and points <= worst
+		then
+			return fish
+		end
+	end
+	return nil
+end
+
+local function autoSell(now: number)
+	local data = ClientState.data
+	if not data then
+		return
+	end
+	if sale then
+		if not inBag(data, sale.id) then
+			sold.fish += 1
+			sold.coins += sale.coins
+			sale = nil
+			nextSell = now + 0.3
+		elseif now > sale.untilTime then
+			sellText = `The game did not accept selling {sale.name}. Trying again in 30 seconds.`
+			sale = nil
+			nextSell = now + 30
+		end
+		return
+	end
+	if not on.sell or now < nextSell then
+		return
+	end
+
+	local fish = fishToSell(data)
+	if fish then
+		sale = {
+			id = fish.u,
+			name = Catalog.fishById[fish.id].name,
+			coins = math.floor(Catalog.sellValue(fish) * Catalog.sellBonus(data) + 0.5),
+			untilTime = now + 4,
+		}
+		Remotes.Do:FireServer("sell", fish.u)
+	end
+	sellText = if sellBelow <= 0
+		then "Type a coins per minute number above to start."
+		else `Sold {sold.fish} fish for {Catalog.short(sold.coins)} coins.`
 end
 
 ---------------------------------------------------------------- fishing loop
@@ -240,9 +834,15 @@ local function step()
 		local since = idleSince or now
 		idleSince = since
 		-- Buys between catches, so a new rod never interrupts a line in the water.
-		if tryBuy(now) then
+		local ok, bought = pcall(tryBuy, now)
+		if not ok then
+			warn("[Yeet & Catch] buying:", bought)
+			pending = nil
+			nextBuy = now + 10
+		elseif bought then
 			nextCast = now + 1
-		elseif on.fish and not on.train and now - since >= throwDelay then
+		end
+		if on.fish and not on.train and now - since >= throwDelay then
 			tryCast(now)
 		end
 	elseif mode == "charge" then
@@ -411,7 +1011,7 @@ local function trainStep()
 	elseif upvalue(letGo, MODE) ~= "idle" then
 		trainText = "Finishing the current catch first."
 	elseif not onIsland() then
-		local gate = workspace.Map:FindFirstChild("TugGate")
+		local gate = (workspace :: any).Map:FindFirstChild("TugGate")
 		local door = gate and gate:FindFirstChild("Door")
 		if not door then
 			trainText = "The Tug of War portal is not here right now."
@@ -488,119 +1088,358 @@ table.insert(
 
 ---------------------------------------------------------------- menu
 
+-- Colours taken from the sunset picture: crimson sky, teal haze, olive gold, black ground.
+local function rgb(r: number, g: number, b: number): Color3
+	return Color3.fromRGB(r, g, b)
+end
+
+local function blend(...: Color3): ColorSequence
+	local colors = { ... }
+	local points = {}
+	for index, color in colors do
+		table.insert(points, ColorSequenceKeypoint.new((index - 1) / (#colors - 1), color))
+	end
+	return ColorSequence.new(points)
+end
+
+local SUNSET = {
+	WindowColor = blend(rgb(66, 16, 26), rgb(30, 17, 30), rgb(13, 32, 36), rgb(9, 11, 11)),
+	LiveAnimation = true,
+	ShadowColor = rgb(0, 0, 0),
+	SurfaceStroke = rgb(96, 48, 52),
+	ContentColor = rgb(238, 228, 214),
+	TitlingColor = rgb(246, 224, 196),
+	ElementTextHoverColor = rgb(255, 246, 232),
+	ActionColor = rgb(196, 176, 110),
+	TabColor = rgb(246, 232, 216),
+	TabBackground = blend(rgb(168, 38, 44), rgb(92, 26, 44)),
+	TabStroke = blend(rgb(222, 84, 72), rgb(110, 40, 58)),
+	ElementGradient = blend(rgb(38, 20, 28), rgb(18, 32, 35)),
+	ElementStroke = rgb(74, 48, 54),
+	ElementStrokeHover = rgb(112, 178, 180),
+	AccentColor = rgb(112, 190, 190),
+	AccentStroke = rgb(158, 216, 208),
+	SliderBackground = rgb(28, 26, 32),
+	SliderBackgroundHover = rgb(38, 35, 42),
+	SliderProgress = blend(rgb(206, 48, 48), rgb(182, 152, 46), rgb(88, 166, 158)),
+	SliderStroke = rgb(82, 58, 62),
+	SliderHandle = rgb(244, 230, 210),
+	ToggleTrack = rgb(44, 36, 42),
+	ToggleKnobOff = rgb(150, 128, 124),
+	DropdownHighlight = rgb(128, 34, 42),
+	FieldBackground = rgb(16, 20, 23),
+	FieldGlow = rgb(120, 32, 40),
+	PlaceholderColor = rgb(150, 138, 132),
+	NeutralButton = rgb(36, 30, 36),
+	NeutralButtonHover = rgb(54, 42, 48),
+	NeutralButtonStroke = rgb(86, 60, 64),
+	ErrorColor = rgb(214, 52, 48),
+	ErrorStrokeColor = rgb(250, 110, 92),
+}
+
+-- Loading on start is decided before the menu exists, so it is kept in its own small file.
+local NO_AUTOLOAD = "yeet-and-catch-no-autoload.txt"
+local autoLoad = not (isfile(NO_AUTOLOAD) and readfile(NO_AUTOLOAD) == "off")
+
 local Rayfield = loadstring(game:HttpGet("https://sirius.menu/gen2"))()
-window = Rayfield:CreateWindow({ name = "Yeet & Catch", subtitle = "Auto fishing" })
+window = Rayfield:CreateWindow({
+	name = "Yeet & Catch",
+	subtitle = "Auto fishing",
+	sidebarLayout = true,
+	theme = SUNSET,
+	configuration = {
+		autoSave = true,
+		autoLoad = autoLoad,
+		fileName = "YeetAndCatch",
+		customFolder = "YeetAndCatch",
+	},
+})
 env.YeetCatchWindow = window
+
+local function toggle(tab: any, key: string, flag: string, name: string, description: string, after: ((boolean) -> ())?)
+	return tab:CreateToggle({
+		name = name,
+		description = description,
+		flag = flag,
+		value = on[key] == true,
+		callback = function(value)
+			on[key] = value
+			notes[key] = nil :: any
+			retryAt[key] = nil :: any
+			if after then
+				after(value)
+			end
+		end,
+	})
+end
+
+local function slider(tab: any, flag: string, name: string, description: string, range: { number }, increment: number, value: number, suffix: string, set: (number) -> ())
+	return tab:CreateSlider({
+		name = name,
+		description = description,
+		flag = flag,
+		range = range,
+		increment = increment,
+		value = value,
+		suffix = suffix,
+		callback = set,
+	})
+end
+
+-- Main
 local tab = window:CreateTab({ name = "Main", icon = 93364949241311 })
-
 tab:CreateSection({ name = "Fishing" })
-tab:CreateToggle({
-	name = "Auto Fish",
-	description = "Throws and hooks for you.",
-	flag = "AutoFish",
-	callback = function(value)
-		on.fish = value
-	end,
-})
-tab:CreateToggle({
-	name = "Auto Minigame",
-	description = "Taps on the bite and keeps the bar on the fish.",
-	flag = "AutoMinigame",
-	callback = function(value)
-		on.minigame = value
-	end,
-})
-tab:CreateToggle({
-	name = "Auto 120%",
-	description = "Lets go at 120% power, on your own throws too.",
-	flag = "Auto120",
-	callback = function(value)
-		on.perfect = value
-	end,
-})
-
-tab:CreateSlider({
-	name = "Throw Delay",
-	description = "Wait after each catch before the next throw.",
-	flag = "ThrowDelay",
-	range = { 0, 10 },
-	increment = 0.1,
-	value = throwDelay,
-	suffix = "s",
-	callback = function(value)
-		throwDelay = value
-	end,
-})
-tab:CreateSlider({
-	name = "Hook Delay",
-	description = "Wait before tapping on a bite.",
-	flag = "HookDelay",
-	range = { 0, 1.2 },
-	increment = 0.1,
-	value = hookDelay,
-	suffix = "s",
-	callback = function(value)
-		hookDelay = value
-	end,
-})
-
-tab:CreateSection({ name = "Aquarium" })
-tab:CreateToggle({
-	name = "Auto Equip Best",
-	description = "Puts your best earning fish in the aquarium.",
-	flag = "AutoEquipBest",
-	callback = function(value)
-		on.aquarium = value
-		lastSet = ""
-	end,
-})
-
+toggle(tab, "fish", "AutoFish", "Auto Fish", "Throws and hooks for you.")
+toggle(tab, "minigame", "AutoMinigame", "Auto Minigame", "Taps on the bite and keeps the bar on the fish.")
+toggle(tab, "perfect", "Auto120", "Auto 120%", "Lets go at 120% power, on your own throws too.")
+slider(tab, "ThrowDelay", "Throw Delay", "Wait after each catch before the next throw.", { 0, 10 }, 0.1, throwDelay, "s", function(value)
+	throwDelay = value
+end)
+slider(tab, "HookDelay", "Hook Delay", "Wait before tapping on a bite.", { 0, 1.2 }, 0.1, hookDelay, "s", function(value)
+	hookDelay = value
+end)
 status = tab:CreateText({ name = "Status", text = "Ready." })
 
-local shopTab = window:CreateTab({ name = "Shop" })
-shopTab:CreateToggle({
-	name = "Auto Buy Next Rod",
-	description = "Buys the next rod when you have enough coins.",
-	flag = "AutoBuyRod",
-	callback = function(value)
-		on.rod = value
-	end,
-})
-shopTab:CreateToggle({
-	name = "Auto Buy Next Bobber",
-	description = "Buys the next bobber when you have enough coins.",
-	flag = "AutoBuyBobber",
-	callback = function(value)
-		on.bobber = value
-	end,
-})
-local shopStatus = shopTab:CreateText({ name = "Next up", text = shopText })
+local rarityNames, rarityByName = {}, {}
+for index, rarity in Catalog.RARITY do
+	table.insert(rarityNames, rarity.name)
+	rarityByName[rarity.name] = index
+end
 
+-- Aquarium
+local tankTab = window:CreateTab({ name = "Aquarium" })
+toggle(tankTab, "collect", "AutoCollect", "Auto Collect Coins", "Collects the coins your aquarium fish earn.", function()
+	lastCollect = 0
+end)
+slider(tankTab, "CollectEvery", "Collect Every", "Time between collections.", { 10, 600 }, 10, collectEvery, "s", function(value)
+	collectEvery = value
+end)
+toggle(tankTab, "aquarium", "AutoEquipBest", "Auto Equip Best", "Puts your best earning fish in the aquarium.", function()
+	lastSet = ""
+end)
+
+-- Sell
+local sellTab = window:CreateTab({ name = "Sell" })
+toggle(sellTab, "sell", "AutoSell", "Auto Sell Fish", "Sells bag fish that match both rules below. Locked and favorite fish are kept.")
+sellTab:CreateInput({
+	name = "Minimum Coins Per Minute",
+	description = "Sells fish that earn less than this. It is the /min number on each fish.",
+	flag = "SellBelow",
+	numeric = true,
+	min = 0,
+	value = "0",
+	callback = function(text)
+		sellBelow = tonumber(text) or 0
+	end,
+})
+sellTab:CreateDropdown({
+	name = "Highest Rarity to Sell",
+	description = "Anything rarer than this is never sold.",
+	flag = "SellRarity",
+	options = rarityNames,
+	value = rarityNames[sellRarity],
+	callback = function(choice)
+		sellRarity = rarityByName[choice] or sellRarity
+	end,
+})
+local sellStatus = sellTab:CreateText({ name = "Status", text = "" })
+
+-- Rolls
+local rollTab = window:CreateTab({ name = "Rolls" })
+toggle(rollTab, "crateCommon", "RollCommon", "Roll Common Chest", "8K coins each. Keeps rolling while you can pay.")
+toggle(rollTab, "crateRare", "RollRare", "Roll Rare Chest", "30K coins each. Keeps rolling while you can pay.")
+toggle(rollTab, "crateLegendary", "RollLegendary", "Roll Legendary Chest", "200 gems each. Keeps rolling while you can pay.")
+toggle(rollTab, "skipRoll", "SkipRoll", "Skip Roll Animation", "Closes the roll screen right away.")
+slider(rollTab, "RollDelay", "Roll Delay", "Wait between rolls.", { 1, 30 }, 1, rollDelay, "s", function(value)
+	rollDelay = value
+end)
+local rollStatus = rollTab:CreateText({ name = "Status", text = "" })
+
+-- Upgrades
+local upTab = window:CreateTab({ name = "Upgrades" })
+toggle(upTab, "rodUp", "AutoUpgradeRod", "Auto Upgrade Rod", "Levels up the rod you have equipped.")
+toggle(upTab, "bobberUp", "AutoUpgradeBobber", "Auto Upgrade Bobber", "Levels up the bobber you have equipped.")
+toggle(upTab, "coach", "AutoCoach", "Auto Coach Kai", "Buys Coach Kai's training, cheapest first.")
+toggle(upTab, "tank", "AutoUpgradeTank", "Auto Upgrade Aquarium", "Buys the next aquarium level.")
+local upStatus = upTab:CreateText({ name = "Status", text = "" })
+
+-- Bait
+local baitTab = window:CreateTab({ name = "Bait" })
+toggle(baitTab, "FatWorm", "BuyFatWorm", "Auto Buy Fat Worm", "5K coins for 10. More big and giant fish.")
+toggle(baitTab, "MoonWorm", "BuyMoonWorm", "Auto Buy Moon Worm", "15K coins for 10. Night fish in the daytime.")
+slider(baitTab, "BaitStock", "Keep In Stock", "Buys more when you have fewer than this.", { 10, 1000 }, 10, baitStock, "", function(value)
+	baitStock = value
+end)
+local baitStatus = baitTab:CreateText({ name = "Status", text = "" })
+
+-- Trader Tess
+local tessTab = window:CreateTab({ name = "Trader Tess" })
+toggle(tessTab, "scrap", "BuyScrap", "Auto Buy Scrap Metal", "200 coins each.")
+toggle(tessTab, "shell", "BuyShell", "Auto Buy Pearl Shell", "1.5K coins each.")
+toggle(tessTab, "crystal", "BuyCrystal", "Auto Buy Sea Crystal", "6K coins each.")
+slider(tessTab, "MaterialStock", "Keep In Stock", "Buys more when you have fewer than this.", { 5, 500 }, 5, materialStock, "", function(value)
+	materialStock = value
+end)
+local tessStatus = tessTab:CreateText({ name = "Status", text = "" })
+
+-- Shop
+local shopTab = window:CreateTab({ name = "Shop" })
+toggle(shopTab, "rod", "AutoBuyRod", "Auto Buy Next Rod", "Buys the next rod when you have enough coins.")
+toggle(shopTab, "bobber", "AutoBuyBobber", "Auto Buy Next Bobber", "Buys the next bobber when you have enough coins.")
+shopTab:CreateInput({
+	name = "Coins to Keep",
+	description = "Every auto buy, roll and upgrade stops before going below this.",
+	flag = "CoinsToKeep",
+	numeric = true,
+	min = 0,
+	value = "0",
+	callback = function(text)
+		keepCoins = tonumber(text) or 0
+	end,
+})
+local shopStatus = shopTab:CreateText({ name = "Status", text = "" })
+
+-- Strength
 local trainTab = window:CreateTab({ name = "Strength" })
-trainTab:CreateToggle({
-	name = "Auto Tug of War",
-	description = "Walks through the portal and onto a pulling spot. Pauses Auto Fish.",
-	flag = "AutoTug",
-	callback = function(value)
-		on.train = value
-		if not value then
-			trainText = ""
-			stopWalking()
+toggle(trainTab, "train", "AutoTug", "Auto Tug of War", "Walks through the portal and onto a pulling spot. Pauses Auto Fish.", function(value)
+	if not value then
+		trainText = ""
+		stopWalking()
+	end
+end)
+local trainStatus = trainTab:CreateText({ name = "Status", text = "Off." })
+
+-- ESP
+local duckTab = window:CreateTab({ name = "ESP" })
+duckTab:CreateSection({ name = "Secret pools" })
+toggle(duckTab, "poolPeak", "PoolPeak", "Mountain Pond", "Marks the pond at the top of the mountain.")
+toggle(duckTab, "poolGrotto", "PoolGrotto", "Waterfall Grotto", "Marks the way in, then the pool once you are inside.")
+toggle(duckTab, "poolTug", "PoolTug", "Pull Island", "Marks the Tug of War portal, then the island.")
+toggle(duckTab, "poolKraken", "PoolKraken", "Kraken Island", "Marks the gate. It is only there during the Kraken event.")
+duckTab:CreateSection({ name = "Golden ducks" })
+toggle(duckTab, "ducks", "DuckESP", "Golden Duck ESP", "Shows every duck you haven't found, through walls.")
+local duckStatus = duckTab:CreateText({ name = "Ducks", text = "" })
+
+-- Webhook
+local hookTab = window:CreateTab({ name = "Webhook" })
+hookTab:CreateInput({
+	name = "Discord Webhook Link",
+	description = "Saved on this PC with your settings. Keep it private.",
+	flag = "WebhookUrl",
+	placeholder = "https://discord.com/api/webhooks/...",
+	value = "",
+	validate = function(text)
+		local good = text == ""
+			or string.find(text, "^https://%w*%.?discord%.com/api/webhooks/%d+/[%w_%-]+$") ~= nil
+			or string.find(text, "^https://discordapp%.com/api/webhooks/%d+/[%w_%-]+$") ~= nil
+		return good, "That is not a Discord webhook link."
+	end,
+	callback = function(text)
+		hook.url = text
+		hook.queue = {}
+		hook.note = if text == "" then "Paste a Discord webhook link to start." else "Ready to send."
+	end,
+})
+toggle(hookTab, "hookCoins", "HookCoins", "Send Coins Collected", "Posts how much each aquarium collection gave you, plus your rarest fish.")
+toggle(hookTab, "hookCatch", "HookCatches", "Send Rarest Fish", "Posts each new catch at or above the rarity below.")
+hookTab:CreateDropdown({
+	name = "Lowest Rarity",
+	flag = "HookRarity",
+	options = rarityNames,
+	value = rarityNames[hook.minRarity],
+	callback = function(choice)
+		hook.minRarity = rarityByName[choice] or hook.minRarity
+	end,
+})
+hookTab:CreateButton({
+	name = "Send Test Message",
+	callback = function()
+		if hook.url == "" then
+			window:Notify({ title = "No webhook", content = "Paste your Discord webhook link first." })
+		else
+			post("Webhook connected", "Yeet & Catch messages will show up here.", rgb(112, 190, 190))
 		end
 	end,
 })
-local trainStatus = trainTab:CreateText({ name = "Status", text = "Off." })
+local hookStatus = hookTab:CreateText({ name = "Status", text = hook.note })
 
-local otherTab = window:CreateTab({ name = "Other" })
-otherTab:CreateToggle({
-	name = "Anti-AFK",
-	description = "Stops Roblox from kicking you for being idle.",
-	flag = "AntiAFK",
-	value = true,
+-- Config
+local configTab = window:CreateTab({ name = "Config" })
+configTab:CreateText({ name = "Auto save", text = "Your settings save by themselves whenever you change one." })
+configTab:CreateToggle({
+	name = "Auto Load",
+	description = "Brings your last settings back when the script starts.",
+	flag = "AutoLoadSettings",
+	forgetState = true,
+	value = autoLoad,
 	callback = function(value)
-		on.afk = value
+		writefile(NO_AUTOLOAD, if value then "on" else "off")
 	end,
 })
+local configName, configPick = "", ""
+local configList: any
+local function refreshConfigs()
+	configList:Refresh(window:ListConfigs())
+end
+configTab:CreateInput({
+	name = "New Config Name",
+	flag = "ConfigName",
+	forgetState = true,
+	placeholder = "Night fishing",
+	maxLength = 30,
+	validate = function(text)
+		return text == "" or string.find(text, "^[%w _%-]+$") ~= nil, "Use letters, numbers and spaces only."
+	end,
+	callback = function(text)
+		configName = text
+	end,
+})
+configTab:CreateButton({
+	name = "Save Config",
+	callback = function()
+		if configName == "" then
+			window:Notify({ title = "Name needed", content = "Type a config name first." })
+			return
+		end
+		local ok = window:Save(configName)
+		window:Notify({ title = if ok then "Config saved" else "Could not save", content = configName })
+		refreshConfigs()
+	end,
+})
+configList = configTab:CreateDropdown({
+	name = "Saved Configs",
+	flag = "ConfigPick",
+	forgetState = true,
+	options = window:ListConfigs(),
+	placeholder = "Pick a config",
+	callback = function(choice)
+		configPick = if type(choice) == "string" then choice else ""
+	end,
+})
+configTab:CreateButton({
+	name = "Load Config",
+	callback = function()
+		if configPick ~= "" then
+			local ok = window:Load(configPick)
+			window:Notify({ title = if ok then "Config loaded" else "Could not load", content = configPick })
+		end
+	end,
+})
+configTab:CreateButton({
+	name = "Delete Config",
+	callback = function()
+		if configPick ~= "" then
+			local name = configPick
+			local ok = window:DeleteConfig(name)
+			window:Notify({ title = if ok then "Config deleted" else "Could not delete", content = name })
+			refreshConfigs()
+		end
+	end,
+})
+
+-- Other
+local otherTab = window:CreateTab({ name = "Other" })
+toggle(otherTab, "afk", "AntiAFK", "Anti-AFK", "Stops Roblox from kicking you for being idle.")
 
 local STEPS = {
 	charge = "Charging the throw",
@@ -649,7 +1488,23 @@ task.spawn(function()
 			break
 		end
 		show(status, describe())
-		show(shopStatus, if on.rod or on.bobber then shopText else "Turn on a toggle to start buying.")
+		show(shopStatus, report({ "rod", "bobber" }))
+		show(rollStatus, report({ "crateCommon", "crateRare", "crateLegendary" }))
+		show(upStatus, report({ "rodUp", "bobberUp", "coach", "tank" }))
+		show(baitStatus, report({ "FatWorm", "MoonWorm" }))
+		show(tessStatus, report({ "scrap", "shell", "crystal" }))
+		show(duckStatus, describeDucks())
+		show(hookStatus, hook.note)
+		show(sellStatus, if on.sell then sellText else "Turn on the toggle to start.")
+		local ok, problem = pcall(function()
+			local now = os.clock()
+			watchBank(now)
+			collect(now)
+			autoSell(now)
+		end)
+		if not ok then
+			warn("[Yeet & Catch] coins and selling:", problem)
+		end
 		show(trainStatus, if on.train then trainText else "Off.")
 		if on.aquarium and os.clock() - checked > 3 then
 			checked = os.clock()
