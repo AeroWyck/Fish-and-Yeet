@@ -1,4 +1,4 @@
--- Yeet & Catch helper: auto fishing, aquarium, rolls, upgrades, buying, selling, training, ESP and webhook
+-- Yeet & Catch helper: auto fishing, aquarium, rolls, upgrades, buying, selling, training, boss battles, ESP and webhook
 -- Drives the game's own fishing code, so throws and catches go through the normal flow.
 
 local Players = game:GetService("Players")
@@ -20,6 +20,7 @@ local Catalog = require(Game:WaitForChild("Catalog")) :: any
 local AquariumLevels = require(ReplicatedStorage:WaitForChild("AquariumLevels")) :: any
 local ClientState = require(LocalPlayer:WaitForChild("PlayerScripts"):WaitForChild("ClientState")) :: any
 local CrateSpin = require(LocalPlayer.PlayerScripts:WaitForChild("CrateSpin")) :: any
+local TessStock = require(Game:WaitForChild("TessStock")) :: any
 local TugConfig = require(Game:WaitForChild("TugConfig")) :: any
 local Throw = ReplicatedStorage:WaitForChild("Inputs"):WaitForChild("FishingContext"):WaitForChild("Throw") :: any
 
@@ -97,6 +98,7 @@ local on: { [string]: boolean } = {
 	skipRoll = true,
 	hookCatch = true,
 	hookCoins = true,
+	bossDodge = true,
 }
 local throwDelay = 0.5
 local hookDelay = 0.3
@@ -111,6 +113,7 @@ local biteAt: number? = nil
 local lastSet = ""
 local idleSince: number? = nil
 local trainText = ""
+local bossBusy = false -- fishing and training wait while this is on
 local duckTexts: { any } = {}
 
 env.YeetCatchStop = function()
@@ -248,7 +251,6 @@ end
 
 local keepCoins = 0
 local baitStock = 100
-local materialStock = 50
 local rollDelay = 2
 local rolled = {} -- crate id -> rolls finished
 local scriptRoll = false
@@ -263,6 +265,65 @@ local nextBuy = 0
 -- `count` goes up when the game accepts the purchase, which is how success is confirmed.
 local function job(key: string, find: (data: any) -> (any, string?))
 	table.insert(jobs, { key = key, find = find })
+end
+
+-- Trader Tess: your own small stock, new every 5 minutes. First in line because it runs out.
+local tessSkip: { [string]: number } = {}
+
+local function tessLeft(data: any, entry: any, number: number): number
+	return entry.amount - TessStock.bought(data, number, entry.item.id)
+end
+
+local function tessName(item: any): string
+	local name = TessStock.info(item).name
+	return if item.count > 1 then `{item.count} {name}` else name
+end
+
+job("tess", function(data)
+	local number = TessStock.number()
+	local short: string? = nil
+	for _, entry in TessStock.list(LocalPlayer.UserId, number) do
+		local item = entry.item
+		if tessLeft(data, entry, number) > 0 and os.clock() >= (tessSkip[item.id] or 0) then
+			if data.coins - item.price < keepCoins then
+				short = short or `{tessName(item)}: {Catalog.short(data.coins)} of {Catalog.short(item.price + keepCoins)} coins`
+			else
+				return {
+					action = "tess",
+					id = item.id,
+					name = tessName(item),
+					coins = item.price,
+					count = function(now)
+						return TessStock.bought(now, number, item.id)
+					end,
+					-- One refused item must not hold up the rest of the stock.
+					refused = function()
+						tessSkip[item.id] = os.clock() + 30
+					end,
+				}
+			end
+		end
+	end
+	return nil, short or "Waiting for new stock."
+end)
+
+local function describeTess(): string
+	local data = ClientState.data
+	if not data then
+		return "Waiting for the game to load."
+	end
+	local number, left = TessStock.number(), TessStock.left()
+	local lines = {}
+	for _, entry in TessStock.list(LocalPlayer.UserId, number) do
+		local remaining = tessLeft(data, entry, number)
+		local state = if remaining > 0 then `{remaining} left, {Catalog.short(entry.item.price)} coins each` else "sold out"
+		table.insert(lines, `- {tessName(entry.item)}: {state}`)
+	end
+	table.insert(lines, string.format("New stock in %d:%02d", left // 60, left % 60))
+	if on.tess and notes.tess then
+		table.insert(lines, notes.tess)
+	end
+	return table.concat(lines, "\n")
 end
 
 job("tank", function(data)
@@ -392,24 +453,6 @@ for _, bait in { Catalog.baitById.FatWorm, Catalog.baitById.MoonWorm } do
 	end)
 end
 
-for _, material in Catalog.MATERIALS do
-	job(material.id, function(data)
-		local have = data.mats[material.id] or 0
-		if have >= materialStock then
-			return nil, `{material.name}: {have} in stock.`
-		end
-		return {
-			action = "material",
-			id = material.id,
-			name = material.name,
-			coins = material.price,
-			count = function(now)
-				return now.mats[material.id] or 0
-			end,
-		}
-	end)
-end
-
 for _, crate in Catalog.CRATES do
 	job("crate" .. crate.id, function()
 		if crate.diamonds and LocalPlayer:GetAttribute("DiamondCrates") ~= true then
@@ -443,7 +486,11 @@ local function tryBuy(now: number): boolean
 			pending = nil
 		elseif now > pending.untilTime then
 			notes[pending.key] = `The game did not accept {pending.name}. Trying again in 30 seconds.`
-			retryAt[pending.key] = now + 30
+			if pending.refused then
+				pending.refused()
+			else
+				retryAt[pending.key] = now + 30
+			end
 			pending = nil
 		end
 		return false
@@ -842,7 +889,7 @@ local function step()
 		elseif bought then
 			nextCast = now + 1
 		end
-		if on.fish and not on.train and now - since >= throwDelay then
+		if on.fish and not on.train and not bossBusy and now - since >= throwDelay then
 			tryCast(now)
 		end
 	elseif mode == "charge" then
@@ -931,11 +978,12 @@ local function onIsland(): boolean
 end
 
 local function training(): boolean
-	return alive and on.train
+	return alive and on.train and not bossBusy
 end
 
 -- Walks to a point. Returns early when `done` says so, or when the walk gets stuck.
-local function walkTo(goal: Vector3, reach: number, done: () -> boolean): boolean
+local function walkTo(goal: Vector3, reach: number, done: () -> boolean, keepGoing: (() -> boolean)?): boolean
+	local wanted = keepGoing or training
 	local _, root = body()
 	if not root then
 		return false
@@ -956,7 +1004,7 @@ local function walkTo(goal: Vector3, reach: number, done: () -> boolean): boolea
 		local started = os.clock()
 		while true do
 			local humanoid, here = body()
-			if not humanoid or not training() then
+			if not humanoid or not wanted() then
 				return false
 			elseif done() then
 				return true
@@ -1063,7 +1111,7 @@ end
 
 task.spawn(function()
 	while alive do
-		if on.train then
+		if training() then
 			local ok, problem = pcall(trainStep)
 			if not ok then
 				warn("[Yeet & Catch] training:", problem)
@@ -1073,6 +1121,299 @@ task.spawn(function()
 		task.wait(0.25)
 	end
 end)
+
+---------------------------------------------------------------- boss battle (walking only)
+
+local BossState: any = Game:FindFirstChild("BossState")
+local BossConfig: any = Game:FindFirstChild("BossConfig") and (require(Game.BossConfig) :: any)
+local bossLead = 90 -- seconds before the ship leaves to start walking
+local bossText = ""
+local attacks: { any } = {}
+local dropLine = false
+
+local function bossPhase(): string
+	return BossState and BossState:GetAttribute("Phase") or "Idle"
+end
+
+local function inBattle(): boolean
+	return LocalPlayer:GetAttribute("InBoss") == true
+end
+
+local function canFight(): boolean
+	return alive and inBattle() and bossPhase() == "Fight" and LocalPlayer:GetAttribute("BossDown") == nil
+end
+
+-- Seconds until the ship leaves, or nil when no battle is coming.
+local function shipLeaves(): number?
+	if not BossState or not Catalog.limitedOn("HammerKraken") then
+		return nil
+	end
+	local phase = bossPhase()
+	local ends = tonumber(BossState:GetAttribute("Ends")) or 0
+	local left = ends - workspace:GetServerTimeNow()
+	if phase == "Join" then
+		return left
+	elseif phase == "Idle" and ends < Catalog.limitedEnds("HammerKraken") then
+		return left + BossConfig.JOIN
+	end
+	return nil
+end
+
+local function clockText(seconds: number): string
+	local whole = math.max(0, math.ceil(seconds))
+	return string.format("%d:%02d", whole // 60, whole % 60)
+end
+
+local function headingToBoss(): boolean
+	return alive and on.bossJoin and bossBusy and not inBattle()
+end
+
+-- One leg of the walk to the ship's circle, from wherever you are.
+local function walkToShip()
+	local _, root = body()
+	if not root then
+		return
+	end
+	local here = root.Position
+	local goal: Vector3?
+	local arrived: () -> boolean
+	local reach = 1
+
+	if here.X < -1800 then
+		local ring = BossState:GetAttribute("Ring")
+		goal = if typeof(ring) == "CFrame" then ring.Position else nil
+		if goal and flat(here, goal) < 5 then
+			bossText = "In the circle. Waiting for the ship."
+			return
+		end
+		bossText = "Walking to the ship's circle."
+		reach = 4
+		arrived = inBattle
+	elseif onIsland() then
+		goal = Vector3.new(3000, 16, 59)
+		bossText = "Leaving Pull Island."
+		arrived = function()
+			return not onIsland()
+		end
+	elseif here.Y < -100 then
+		goal = Vector3.new(89, -212, 420)
+		bossText = "Leaving the Waterfall Grotto."
+		arrived = function()
+			local _, now = body()
+			return now ~= nil and now.Position.Y > -100
+		end
+	else
+		goal = krakenDoor()
+		bossText = "Walking to the Kraken Island gate."
+		arrived = function()
+			local _, now = body()
+			return now ~= nil and now.Position.X < -1800
+		end
+	end
+
+	if not goal then
+		bossText = "The Kraken Island gate is not here right now."
+	elseif walkTo(goal, reach, arrived, headingToBoss) then
+		task.wait(if reach > 1 then 0.2 else 1.5) -- let a portal finish
+	else
+		bossText = "Can't find a walking path to the boss from here."
+		task.wait(1)
+	end
+end
+
+-- Hook an arm until all four are down, then the head while its shell is open.
+local function bossTarget(): string?
+	local open = tonumber(BossState:GetAttribute("Open")) or 0
+	if open > workspace:GetServerTimeNow() + 0.2 then
+		return "Head"
+	end
+	local best: string? = nil
+	local lowest = math.huge
+	for index = 1, #BossConfig.ARMS do
+		local health = tonumber(BossState:GetAttribute("Arm" .. index)) or 1
+		if health > 0 and health < lowest then
+			best, lowest = "Arm" .. index, health
+		end
+	end
+	return best
+end
+
+local function attackOnce()
+	local target = bossTarget()
+	if not target then
+		return
+	end
+	dropLine = false
+	Remotes.Boss:FireServer("line", target)
+	-- The game needs this long between hooking and pulling.
+	local started = os.clock()
+	while os.clock() - started < BossConfig.PULL_WAIT + 0.2 do
+		task.wait(0.05)
+		if not canFight() or not on.bossFight or dropLine or bossTarget() ~= target then
+			Remotes.Boss:FireServer("line", nil)
+			return
+		end
+	end
+	Remotes.Boss:FireServer("pull", target)
+	task.wait(0.1)
+	Remotes.Boss:FireServer("line", nil)
+	task.wait(0.4)
+end
+
+-- Same shapes the server uses to decide a hit, with room to spare around you.
+local MARGIN = { Vector2.new(0, 0), Vector2.new(2, 0), Vector2.new(-2, 0), Vector2.new(0, 2), Vector2.new(0, -2) }
+
+local function dangerous(x: number, z: number, now: number): boolean
+	for _, attack in attacks do
+		local rules = BossConfig.ATTACKS[attack.kind]
+		if rules and now < attack.hit + (rules.burn or 0.3) + (if attack.kind == "slam" then #attack.arms * 0.55 else 0) then
+			for _, offset in MARGIN do
+				local px, pz = x + offset.X, z + offset.Y
+				if attack.kind == "sweep" then
+					if math.abs(pz - attack.z) < rules.wide then
+						return true
+					end
+				elseif BossConfig.isHit(attack, px, pz, if attack.kind == "slam" then -1 else 0) then
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
+local function nearCannon(x: number, z: number): boolean
+	for _, cannon in BossConfig.CANNONS do
+		if (x - cannon[1]) ^ 2 + (z - cannon[2]) ^ 2 < 36 then
+			return true
+		end
+	end
+	return false
+end
+
+local function dodge()
+	local humanoid, root = body()
+	if not humanoid then
+		return
+	end
+	local now = workspace:GetServerTimeNow()
+	for index = #attacks, 1, -1 do
+		if now > attacks[index].hit + 5 then
+			table.remove(attacks, index)
+		end
+	end
+
+	local here = BossConfig.ORIGIN:PointToObjectSpace(root.Position)
+	if not dangerous(here.X, here.Z, now) then
+		return
+	end
+	local best: Vector3? = nil
+	local nearest = math.huge
+	for x = -12, 12, 2 do
+		for z = -7, 11, 2 do
+			local away = (x - here.X) ^ 2 + (z - here.Z) ^ 2
+			if away < nearest and not nearCannon(x, z) and not dangerous(x, z, now) then
+				best, nearest = Vector3.new(x, 0, z), away
+			end
+		end
+	end
+	if best then
+		humanoid:MoveTo(BossConfig.ORIGIN * BossConfig.deck(best.X, best.Z))
+	end
+end
+
+if BossState and BossConfig then
+	table.insert(
+		connections,
+		Remotes:WaitForChild("Boss").OnClientEvent:Connect(function(kind, data)
+			if kind == "attack" and type(data) == "table" and type(data.hit) == "number" then
+				table.insert(attacks, data)
+			elseif kind == "hurt" then
+				dropLine = true
+			end
+		end)
+	)
+
+	-- Joining and attacking
+	task.spawn(function()
+		while alive do
+			local left = shipLeaves()
+			bossBusy = inBattle() or (on.bossJoin and left ~= nil and left < bossLead)
+			local ok, problem = pcall(function()
+				if inBattle() then
+					if canFight() and on.bossFight then
+						-- Hooking is safer than a cannon, which pins you in place.
+						for index = 1, #BossConfig.CANNONS do
+							if BossState:GetAttribute("Gun" .. index) == LocalPlayer.UserId then
+								Remotes.Boss:FireServer("gunoff")
+							end
+						end
+						attackOnce()
+					end
+				elseif bossBusy then
+					if upvalue(letGo, MODE) ~= "idle" then
+						bossText = "Finishing the current catch first."
+					else
+						walkToShip()
+					end
+				end
+			end)
+			if not ok then
+				warn("[Yeet & Catch] boss:", problem)
+				task.wait(2)
+			end
+			task.wait(0.1)
+		end
+	end)
+
+	-- Dodging runs on its own, so a hook in progress never delays it.
+	task.spawn(function()
+		while alive do
+			if on.bossDodge and canFight() then
+				local ok, problem = pcall(dodge)
+				if not ok then
+					warn("[Yeet & Catch] dodging:", problem)
+					task.wait(1)
+				end
+			elseif not inBattle() then
+				table.clear(attacks)
+			end
+			task.wait(0.05)
+		end
+	end)
+end
+
+local function describeBoss(): string
+	if not (BossState and BossConfig) then
+		return "This version of the game has no boss battle."
+	end
+	if inBattle() then
+		local phase = bossPhase()
+		if phase == "Fight" then
+			local health = tonumber(BossState:GetAttribute("Hp")) or 0
+			local most = math.max(1, tonumber(BossState:GetAttribute("MaxHp")) or 1)
+			local hearts = LocalPlayer:GetAttribute("BossHearts") or 0
+			if LocalPlayer:GetAttribute("BossDown") ~= nil then
+				return "You are down. You get up by yourself in a few seconds."
+			end
+			return `Boss health {math.ceil(health / most * 100)}%. Your hearts: {hearts}. Target: {bossTarget() or "waiting"}`
+		elseif phase == "Win" then
+			return "You won!"
+		elseif phase == "Lose" then
+			return "Time ran out. The boss got away."
+		end
+		return "On the ship."
+	end
+	local left = shipLeaves()
+	if not left then
+		return if Catalog.limitedOn("HammerKraken")
+			then "A battle is on. Waiting for the next ship."
+			else "The Kraken event is off right now, so there are no battles."
+	elseif bossBusy and bossText ~= "" then
+		return `{bossText} Ship leaves in {clockText(left)}.`
+	end
+	return `Next ship leaves in {clockText(left)}.`
+end
 
 ---------------------------------------------------------------- anti-AFK
 
@@ -1274,13 +1615,8 @@ local baitStatus = baitTab:CreateText({ name = "Status", text = "" })
 
 -- Trader Tess
 local tessTab = window:CreateTab({ name = "Trader Tess" })
-toggle(tessTab, "scrap", "BuyScrap", "Auto Buy Scrap Metal", "200 coins each.")
-toggle(tessTab, "shell", "BuyShell", "Auto Buy Pearl Shell", "1.5K coins each.")
-toggle(tessTab, "crystal", "BuyCrystal", "Auto Buy Sea Crystal", "6K coins each.")
-slider(tessTab, "MaterialStock", "Keep In Stock", "Buys more when you have fewer than this.", { 5, 500 }, 5, materialStock, "", function(value)
-	materialStock = value
-end)
-local tessStatus = tessTab:CreateText({ name = "Status", text = "" })
+toggle(tessTab, "tess", "TessBuyAll", "Auto Buy All Stock", "Buys everything Tess has, again after every refresh.")
+local tessStatus = tessTab:CreateText({ name = "Stock right now", text = "" })
 
 -- Shop
 local shopTab = window:CreateTab({ name = "Shop" })
@@ -1308,6 +1644,21 @@ toggle(trainTab, "train", "AutoTug", "Auto Tug of War", "Walks through the porta
 	end
 end)
 local trainStatus = trainTab:CreateText({ name = "Status", text = "Off." })
+
+-- Boss
+local bossTab = window:CreateTab({ name = "Boss" })
+toggle(bossTab, "bossJoin", "BossJoin", "Auto Join Boss", "Walks to the ship before it leaves. Pauses fishing and training.", function(value)
+	if not value and not inBattle() then
+		bossText = ""
+		stopWalking()
+	end
+end)
+toggle(bossTab, "bossFight", "BossFight", "Auto Fight", "Pulls down the tentacles, then hits the head while it is open.")
+toggle(bossTab, "bossDodge", "BossDodge", "Auto Dodge", "Walks out of every marked attack.")
+slider(bossTab, "BossLead", "Leave Early", "How long before the ship leaves to start walking.", { 40, 240 }, 10, bossLead, "s", function(value)
+	bossLead = value
+end)
+local bossStatus = bossTab:CreateText({ name = "Status", text = "" })
 
 -- ESP
 local duckTab = window:CreateTab({ name = "ESP" })
@@ -1460,6 +1811,8 @@ local function describe(): string
 	local mode = upvalue(letGo, MODE)
 	if STEPS[mode] then
 		return `{STEPS[mode]}. {bag}`
+	elseif bossBusy then
+		return `Paused for the boss battle. {bag}`
 	elseif on.train then
 		return `Paused while training strength. {bag}`
 	elseif not on.fish then
@@ -1492,7 +1845,7 @@ task.spawn(function()
 		show(rollStatus, report({ "crateCommon", "crateRare", "crateLegendary" }))
 		show(upStatus, report({ "rodUp", "bobberUp", "coach", "tank" }))
 		show(baitStatus, report({ "FatWorm", "MoonWorm" }))
-		show(tessStatus, report({ "scrap", "shell", "crystal" }))
+		show(tessStatus, describeTess())
 		show(duckStatus, describeDucks())
 		show(hookStatus, hook.note)
 		show(sellStatus, if on.sell then sellText else "Turn on the toggle to start.")
@@ -1505,7 +1858,8 @@ task.spawn(function()
 		if not ok then
 			warn("[Yeet & Catch] coins and selling:", problem)
 		end
-		show(trainStatus, if on.train then trainText else "Off.")
+		show(trainStatus, if on.train and bossBusy then "Paused for the boss battle." elseif on.train then trainText else "Off.")
+		show(bossStatus, describeBoss())
 		if on.aquarium and os.clock() - checked > 3 then
 			checked = os.clock()
 			local ok, problem = pcall(placeBest)
